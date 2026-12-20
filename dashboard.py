@@ -5,6 +5,7 @@ import base64
 import asyncio
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 from streamlit_lightweight_charts import renderLightweightCharts
 from signal_engine import MarketSignalEngine
 from otm_risk_module import render_otm_risk_tab
@@ -46,6 +47,78 @@ def get_logo_html():
         f'style="height:56px;width:56px;object-fit:contain;background:#ffffff;'
         f'border-radius:10px;padding:4px;box-shadow:0 2px 8px rgba(0,0,0,0.35);" />'
     )
+
+
+def play_alert_sound(alert_type: str):
+    """Play a distinct browser audio buzz using Web Audio API (works on PC, Cloud & Mobile)."""
+    # Entry: crisp rising double-chime | Exit: lower double-buzz warning
+    freqs = [880, 1175] if alert_type == "ENTRY" else [440, 310]
+    wave = "sine" if alert_type == "ENTRY" else "sawtooth"
+    uid = int(time.time() * 1000)
+
+    components.html(
+        f"""
+        <script>
+        (function() {{
+            const key = "jb_audio_{uid}";
+            if (window.lastPlayed === key) return;
+            window.lastPlayed = key;
+            try {{
+                const AudioCtx = window.parent.AudioContext || window.parent.webkitAudioContext;
+                const ctx = new AudioCtx();
+                if (ctx.state === "suspended") ctx.resume();
+
+                const notes = {freqs};
+                notes.forEach((freq, i) => {{
+                    const osc = ctx.createOscillator();
+                    const gain = ctx.createGain();
+                    osc.type = "{wave}";
+                    osc.frequency.setValueAtTime(freq, ctx.currentTime + i * 0.22);
+                    gain.gain.setValueAtTime(0.18, ctx.currentTime + i * 0.22);
+                    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + i * 0.22 + 0.19);
+                    osc.connect(gain);
+                    gain.connect(ctx.destination);
+                    osc.start(ctx.currentTime + i * 0.22);
+                    osc.stop(ctx.currentTime + i * 0.22 + 0.20);
+                }});
+            }} catch (e) {{
+                console.log("Audio blocked until user interacts with page:", e);
+            }}
+        }})();
+        </script>
+        """,
+        height=0,
+        width=0,
+    )
+
+
+def check_and_trigger_alerts(data_map: dict, enabled: bool):
+    """Trigger Entry or Exit buzz only when an index transitions into a new signal."""
+    if "prev_signals" not in st.session_state:
+        st.session_state.prev_signals = {}
+
+    triggered = None
+    for idx_name, d in data_map.items():
+        if not d:
+            continue
+        curr_sig = d.get("short_signal", "")
+        prev_sig = st.session_state.prev_signals.get(idx_name)
+
+        if prev_sig is not None and curr_sig != prev_sig:
+            if curr_sig in ("BUY CE", "BUY PE"):
+                triggered = ("ENTRY", f"{idx_name}: {curr_sig} ({d.get('strike_hint', '')})")
+            elif "EXIT" in curr_sig or (
+                prev_sig in ("BUY CE", "HOLD CE", "BUY PE", "HOLD PE")
+                and curr_sig not in ("BUY CE", "HOLD CE", "BUY PE", "HOLD PE")
+            ):
+                triggered = ("EXIT", f"{idx_name}: {curr_sig}")
+
+        st.session_state.prev_signals[idx_name] = curr_sig
+
+    if enabled and triggered:
+        alert_kind, msg = triggered
+        play_alert_sound(alert_kind)
+        st.toast(f"🔔 {msg}", icon="🟢" if alert_kind == "ENTRY" else "🟠")
 
 
 if "chart_reset_id" not in st.session_state:
@@ -317,10 +390,23 @@ else:
             st.session_state.chart_reset_id += 1
             st.rerun()
 
+    a1, a2, _ = st.columns([1.2, 1.0, 5.8])
+    with a1:
+        enable_audio = st.checkbox("🔔 Entry/Exit Buzz", value=True)
+    with a2:
+        if st.button("Test Buzz"):
+            play_alert_sound("ENTRY")
+            st.toast("🔔 Audio unlocked — Entry & Exit buzz active!")
+
     # Sub-second WebSocket LTP + Cached Candles = Near Real-Time Entry & Exit Signals
     nifty_data = engine.analyze_index("NIFTY 50")
     sensex_data = engine.analyze_index("SENSEX")
     bnf_data = engine.analyze_index("BANK NIFTY")
+
+    check_and_trigger_alerts(
+        {"NIFTY 50": nifty_data, "SENSEX": sensex_data, "BANK NIFTY": bnf_data},
+        enabled=enable_audio,
+    )
 
     cas_phase_label = (nifty_data or sensex_data or bnf_data or {}).get("cas_phase", "Regular Session")
     st.markdown(
