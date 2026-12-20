@@ -390,13 +390,51 @@ else:
             st.session_state.chart_reset_id += 1
             st.rerun()
 
-    a1, a2, _ = st.columns([1.2, 1.0, 5.8])
+    if "audio_armed" not in st.session_state:
+        st.session_state.audio_armed = True
+
+    st.markdown(
+        """
+        <style>
+        div[data-testid="stHorizontalBlock"] button[kind="primary"] {
+            background-color: #16a34a; border-color: #15803d; color: #ffffff;
+        }
+        div.entry-btn button {
+            background-color: #064e3b !important; border-color: #059669 !important; color: #6ee7b7 !important;
+        }
+        div.exit-btn button {
+            background-color: #78350f !important; border-color: #d97706 !important; color: #fde68a !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    a1, a2, a3, a4 = st.columns([1.8, 1.25, 1.15, 3.8])
     with a1:
-        enable_audio = st.checkbox("🔔 Entry/Exit Buzz", value=True)
+        armed_label = "✅ Sound & Screen Lock Armed" if st.session_state.audio_armed else "🔇 Audio Alerts Paused"
+        if st.button(armed_label, type="primary" if st.session_state.audio_armed else "secondary", use_container_width=True):
+            st.session_state.audio_armed = not st.session_state.audio_armed
+            st.rerun()
+        enable_audio = st.session_state.audio_armed
     with a2:
-        if st.button("Test Buzz"):
+        st.markdown('<div class="entry-btn">', unsafe_allow_html=True)
+        if st.button("Test Entry Chime", use_container_width=True):
             play_alert_sound("ENTRY")
-            st.toast("🔔 Audio unlocked — Entry & Exit buzz active!")
+            st.toast("Entry chime triggered!", icon="🟢")
+        st.markdown("</div>", unsafe_allow_html=True)
+    with a3:
+        st.markdown('<div class="exit-btn">', unsafe_allow_html=True)
+        if st.button("Test Exit Buzz", use_container_width=True):
+            play_alert_sound("EXIT")
+            st.toast("Exit buzz triggered!", icon="🟠")
+        st.markdown("</div>", unsafe_allow_html=True)
+    with a4:
+        status_txt = "Active (will buzz on Entry/Exit)" if enable_audio else "Muted (click button to arm)"
+        st.markdown(
+            f"<div style='padding-top:9px;color:#94a3b8;font-size:13px;'>{status_txt}</div>",
+            unsafe_allow_html=True,
+        )
 
     # Sub-second WebSocket LTP + Cached Candles = Near Real-Time Entry & Exit Signals
     nifty_data = engine.analyze_index("NIFTY 50")
