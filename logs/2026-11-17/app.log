@@ -1,0 +1,11 @@
+[W 261117 15:51:30 smartWebSocketV2:318] Attempting to resubscribe/reconnect (Attempt 1)...
+[W 261117 15:51:50 smartWebSocketV2:342] Connection closed due to max retry attempts reached.
+[W 261117 15:51:50 smartWebSocketV2:342] Connection closed due to max retry attempts reached.
+[W 261117 15:51:50 smartWebSocketV2:342] Connection closed due to max retry attempts reached.
+[I 261117 16:40:02 smartConnect:124] in pool
+[I 261117 16:40:34 smartConnect:124] in pool
+[I 261117 16:43:36 smartConnect:124] in pool
+[W 261117 16:43:38 smartWebSocketV2:318] Attempting to resubscribe/reconnect (Attempt 1)...
+[W 261117 16:43:48 smartWebSocketV2:342] Connection closed due to max retry attempts reached.
+[W 261117 16:43:48 smartWebSocketV2:342] Connection closed due to max retry attempts reached.
+[W 261117 16:43:48 smartWebSocketV2:342] Connection closed due to max retry attempts reached.

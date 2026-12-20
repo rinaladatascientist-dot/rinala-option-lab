@@ -1,0 +1,9 @@
+streamlit
+smartapi-python
+pyotp
+python-dotenv
+requests
+pandas
+pandas-ta
+yfinance
+streamlit-lightweight-charts
