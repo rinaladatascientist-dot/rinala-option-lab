@@ -12,6 +12,15 @@ import pandas_ta as ta
 from dotenv import load_dotenv
 from SmartApi import SmartConnect
 from SmartApi.smartWebSocketV2 import SmartWebSocketV2
+from zoneinfo import ZoneInfo
+
+IST = ZoneInfo("Asia/Kolkata")
+
+def ist_now() -> datetime.datetime:
+    return datetime.datetime.now(IST).replace(tzinfo=None)
+
+def ist_today() -> datetime.date:
+    return datetime.datetime.now(IST).date()
 
 load_dotenv()
 
@@ -116,7 +125,7 @@ class MarketSignalEngine:
             pass
 
     def _load_scrip_master(self):
-        today_str = datetime.date.today().strftime("%Y-%m-%d")
+        today_str = ist_today().strftime("%Y-%m-%d")
         if os.path.exists(SCRIP_CACHE_FILE):
             try:
                 with open(SCRIP_CACHE_FILE, "rb") as f:
@@ -169,7 +178,7 @@ class MarketSignalEngine:
 
     def get_cas_status(self, exchange: str, token: str):
         """SEBI Revised CAS & F&O Timings (Effective Dec 7, 2026): CAS runs 3:30-3:40 PM, F&O till 3:45 PM."""
-        hhmm = datetime.datetime.now().strftime("%H:%M")
+        hhmm = ist_now().strftime("%H:%M")
         if "15:15" <= hhmm <= "15:29":
             phase = "CAS Ref VWAP Window (3:15-3:30 PM)"
         elif hhmm == "15:30":
@@ -237,7 +246,7 @@ class MarketSignalEngine:
         dte = int((nearest["expiry_dt"] - today_dt).days)
 
         if (force_next_expiry and dte <= 1 and len(subset) > 1) or (
-            dte == 0 and datetime.datetime.now().strftime("%H:%M") >= "14:00" and len(subset) > 1
+            dte == 0 and ist_now().strftime("%H:%M") >= "14:00" and len(subset) > 1
         ):
             nearest = subset.iloc[1]
             dte = int((nearest["expiry_dt"] - today_dt).days)
@@ -416,7 +425,7 @@ class MarketSignalEngine:
         pnl_pct = round((pnl_pts / entry_ltp) * 100.0, 1) if entry_ltp > 0 else 0.0
         pnl_rs = round(pnl_pts * qty, 0)
         otm_dist = round(strike - spot_ltp, 1) if opt_type == "CE" else round(spot_ltp - strike, 1)
-        hhmm = datetime.datetime.now().strftime("%H:%M")
+        hhmm = ist_now().strftime("%H:%M")
 
         if pnl_pct <= -25.0:
             verdict = "EXIT NOW (Hard Stop-Loss Hit)"
@@ -532,7 +541,7 @@ class MarketSignalEngine:
         if underlying in self._vwap_cache and (now_ts - self._vwap_cache[underlying][0]) < 300:
             return self._vwap_cache[underlying][1]
 
-        now_hhmm = datetime.datetime.now().strftime("%H:%M")
+        now_hhmm = ist_now().strftime("%H:%M")
         # Skip futures candle REST call during pre-open / after-hours or active rate limit
         if not ("09:15" <= now_hhmm <= "15:45") or self.is_rate_limited():
             return self._vwap_cache.get(underlying, (0, None))[1]
@@ -568,7 +577,7 @@ class MarketSignalEngine:
         return vwap_val
 
     def get_session_regime(self, hhmm: str):
-        today_dt = datetime.date.today()
+        today_dt = ist_today()
         today_str = today_dt.strftime("%Y-%m-%d")
         if today_dt.weekday() >= 5:
             return {"name": "WEEKEND — MARKET CLOSED", "score": 0, "allow_new": False}
@@ -609,7 +618,7 @@ class MarketSignalEngine:
 
         # Pull at least 10 calendar days so holidays + weekends never leave old/sparse history
         effective_days = max(days, 10) if interval == "FIVE_MINUTE" else days
-        to_date = datetime.datetime.now()
+        to_date = ist_now()
         from_date = to_date - datetime.timedelta(days=effective_days)
         params = {
             "exchange": exchange,
@@ -685,7 +694,7 @@ class MarketSignalEngine:
         if df.empty or len(df) < 30:
             return None
 
-        now_dt = datetime.datetime.now()
+        now_dt = ist_now()
         now_hhmm = now_dt.strftime("%H:%M")
         today_str = now_dt.strftime("%Y-%m-%d")
         is_live_session = (

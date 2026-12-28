@@ -118,7 +118,7 @@ class HighRiskOTMModule:
         pcr = float(base_data.get("pcr", 1.0))
         call_wall = base_data.get("call_wall")
         put_wall = base_data.get("put_wall")
-        hhmm = datetime.datetime.now().strftime("%H:%M")
+        hhmm = ist_now().strftime("%H:%M")
 
         latest = df.iloc[-1]
         ema9 = float(latest["ema9"])
