@@ -5,6 +5,7 @@ import base64
 import asyncio
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 from streamlit_lightweight_charts import renderLightweightCharts
 from signal_engine import MarketSignalEngine
 from otm_risk_module import render_otm_risk_tab
@@ -48,12 +49,82 @@ def get_logo_html():
     )
 
 
+def play_alert_sound(alert_type: str):
+    """Play a distinct browser audio buzz using Web Audio API (works on PC, Cloud & Mobile)."""
+    freqs = [880, 1175] if alert_type == "ENTRY" else [440, 310]
+    wave = "sine" if alert_type == "ENTRY" else "sawtooth"
+    uid = int(time.time() * 1000)
+
+    components.html(
+        f"""
+        <script>
+        (function() {{
+            const key = "jb_audio_{uid}";
+            if (window.lastPlayed === key) return;
+            window.lastPlayed = key;
+            try {{
+                const AudioCtx = window.parent.AudioContext || window.parent.webkitAudioContext;
+                const ctx = new AudioCtx();
+                if (ctx.state === "suspended") ctx.resume();
+
+                const notes = {freqs};
+                notes.forEach((freq, i) => {{
+                    const osc = ctx.createOscillator();
+                    const gain = ctx.createGain();
+                    osc.type = "{wave}";
+                    osc.frequency.setValueAtTime(freq, ctx.currentTime + i * 0.22);
+                    gain.gain.setValueAtTime(0.18, ctx.currentTime + i * 0.22);
+                    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + i * 0.22 + 0.19);
+                    osc.connect(gain);
+                    gain.connect(ctx.destination);
+                    osc.start(ctx.currentTime + i * 0.22);
+                    osc.stop(ctx.currentTime + i * 0.22 + 0.20);
+                }});
+            }} catch (e) {{
+                console.log("Audio blocked until user interacts with page:", e);
+            }}
+        }})();
+        </script>
+        """,
+        height=0,
+        width=0,
+    )
+
+
+def check_and_trigger_alerts(data_map: dict, enabled: bool):
+    """Trigger Entry or Exit buzz only when an index transitions into a new signal."""
+    if "prev_signals" not in st.session_state:
+        st.session_state.prev_signals = {}
+
+    triggered = None
+    for idx_name, d in data_map.items():
+        if not d:
+            continue
+        curr_sig = d.get("short_signal", "")
+        prev_sig = st.session_state.prev_signals.get(idx_name)
+
+        if prev_sig is not None and curr_sig != prev_sig:
+            if curr_sig in ("BUY CE", "BUY PE"):
+                triggered = ("ENTRY", f"{idx_name}: {curr_sig} ({d.get('strike_hint', '')})")
+            elif "EXIT" in curr_sig or (
+                prev_sig in ("BUY CE", "HOLD CE", "BUY PE", "HOLD PE")
+                and curr_sig not in ("BUY CE", "HOLD CE", "BUY PE", "HOLD PE")
+            ):
+                triggered = ("EXIT", f"{idx_name}: {curr_sig}")
+
+        st.session_state.prev_signals[idx_name] = curr_sig
+
+    if enabled and triggered:
+        alert_kind, msg = triggered
+        play_alert_sound(alert_kind)
+        st.toast(f"🔔 {msg}", icon="🟢" if alert_kind == "ENTRY" else "🟠")
+
+
 if "chart_reset_id" not in st.session_state:
     st.session_state.chart_reset_id = 0
 
 query_view = st.query_params.get("view", "grid")
 
-# Top Header & Decoupled Module Launcher
 h1, h2, h3, h4 = st.columns([3.8, 1.4, 1.4, 0.9])
 with h1:
     st.markdown(
@@ -248,18 +319,12 @@ def _format_top_badge(name: str, d: dict) -> str:
     return f"<span><b>{name}:</b> <span style='color:{color};font-weight:700;'>{sig}</span> ({contract}{cas_txt})</span>"
 
 
-# =========================================================
-# ROUTE 1: DECOUPLED HIGH-RISK OTM & EXIT DESK (NEW TAB)
-# =========================================================
 if query_view == "otm":
     nifty_data = engine.analyze_index("NIFTY 50")
     sensex_data = engine.analyze_index("SENSEX")
     bnf_data = engine.analyze_index("BANK NIFTY")
     render_otm_risk_tab(engine, nifty_data, sensex_data, bnf_data)
 
-# =========================================================
-# ROUTE 2: DECOUPLED F&O STOCK SCREENER (NEW TAB)
-# =========================================================
 elif query_view == "screener":
     st.subheader("F&O Stock Options Screener (Large-Cap Heavyweights + Low-Premium Swing Stocks)")
     if st.button("Scan All 28 F&O Stocks Now"):
@@ -295,9 +360,6 @@ elif query_view == "screener":
             st.markdown("#### All 18 Low-Premium High-Swing Stocks")
             st.dataframe(sw_df, width="stretch", hide_index=True)
 
-# =========================================================
-# ROUTE 3: FAST MAIN SCREEN — LIVE 2x2 INDEX GRID + OTM CALLS
-# =========================================================
 else:
     c1, c2, c3, c4, c5, c6, c7 = st.columns([0.8, 0.8, 0.9, 1.0, 1.0, 1.2, 0.8])
     with c1:
@@ -317,10 +379,60 @@ else:
             st.session_state.chart_reset_id += 1
             st.rerun()
 
-    # Sub-second WebSocket LTP + Cached Candles = Near Real-Time Entry & Exit Signals
+    if "audio_armed" not in st.session_state:
+        st.session_state.audio_armed = True
+
+    st.markdown(
+        """
+        <style>
+        div[data-testid="stHorizontalBlock"] button[kind="primary"] {
+            background-color: #16a34a; border-color: #15803d; color: #ffffff;
+        }
+        div.entry-btn button {
+            background-color: #064e3b !important; border-color: #059669 !important; color: #6ee7b7 !important;
+        }
+        div.exit-btn button {
+            background-color: #78350f !important; border-color: #d97706 !important; color: #fde68a !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    a1, a2, a3, a4 = st.columns([1.8, 1.25, 1.15, 3.8])
+    with a1:
+        armed_label = "✅ Sound & Screen Lock Armed" if st.session_state.audio_armed else "🔇 Audio Alerts Paused"
+        if st.button(armed_label, type="primary" if st.session_state.audio_armed else "secondary", use_container_width=True):
+            st.session_state.audio_armed = not st.session_state.audio_armed
+            st.rerun()
+        enable_audio = st.session_state.audio_armed
+    with a2:
+        st.markdown('<div class="entry-btn">', unsafe_allow_html=True)
+        if st.button("Test Entry Chime", use_container_width=True):
+            play_alert_sound("ENTRY")
+            st.toast("Entry chime triggered!", icon="🟢")
+        st.markdown("</div>", unsafe_allow_html=True)
+    with a3:
+        st.markdown('<div class="exit-btn">', unsafe_allow_html=True)
+        if st.button("Test Exit Buzz", use_container_width=True):
+            play_alert_sound("EXIT")
+            st.toast("Exit buzz triggered!", icon="🟠")
+        st.markdown("</div>", unsafe_allow_html=True)
+    with a4:
+        status_txt = "Active (will buzz on Entry/Exit)" if enable_audio else "Muted (click button to arm)"
+        st.markdown(
+            f"<div style='padding-top:9px;color:#94a3b8;font-size:13px;'>{status_txt}</div>",
+            unsafe_allow_html=True,
+        )
+
     nifty_data = engine.analyze_index("NIFTY 50")
     sensex_data = engine.analyze_index("SENSEX")
     bnf_data = engine.analyze_index("BANK NIFTY")
+
+    check_and_trigger_alerts(
+        {"NIFTY 50": nifty_data, "SENSEX": sensex_data, "BANK NIFTY": bnf_data},
+        enabled=enable_audio,
+    )
 
     cas_phase_label = (nifty_data or sensex_data or bnf_data or {}).get("cas_phase", "Regular Session")
     st.markdown(
@@ -343,14 +455,12 @@ else:
 
     reset_id = st.session_state.chart_reset_id
 
-    # Row 1: NIFTY 50 | SENSEX
     row1_col1, row1_col2 = st.columns(2)
     with row1_col1:
         render_index_card("NIFTY 50", nifty_data, show_emas, show_forecast, show_signals, bar_spacing, reset_id)
     with row1_col2:
         render_index_card("SENSEX", sensex_data, show_emas, show_forecast, show_signals, bar_spacing, reset_id)
 
-    # Row 2: BANK NIFTY | Live Entry/Exit Matrix + 3-Strike OTM Calls & Puts for All 3 Indices
     row2_col1, row2_col2 = st.columns(2)
     with row2_col1:
         render_index_card("BANK NIFTY", bnf_data, show_emas, show_forecast, show_signals, bar_spacing, reset_id)

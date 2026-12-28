@@ -151,6 +151,9 @@ class MarketSignalEngine:
             print(f"[SCRIP MASTER WARNING] {e}")
             return pd.DataFrame(), pd.DataFrame(), {}
 
+    def is_rate_limited(self) -> bool:
+        return time.time() < self.rate_limit_until
+
     def _throttle(self, min_gap=1.1):
         with self.api_lock:
             now = time.time()
@@ -161,7 +164,7 @@ class MarketSignalEngine:
                 time.sleep(min_gap - elapsed)
             self.last_api_call = time.time()
 
-    def _mark_rate_limited(self, cooldown_sec=25.0):
+    def _mark_rate_limited(self, cooldown_sec=30.0):
         self.rate_limit_until = time.time() + cooldown_sec
 
     def get_cas_status(self, exchange: str, token: str):
@@ -180,8 +183,7 @@ class MarketSignalEngine:
         else:
             phase = "Regular Continuous Session"
 
-        # Only query CAS reference price from REST API during 15:15 - 15:45 IST
-        if not ("15:15" <= hhmm <= "15:45"):
+        if not ("15:15" <= hhmm <= "15:45") or self.is_rate_limited():
             return {"phase": phase, "ref_price": None}
 
         cache_key = f"cas_{exchange}_{token}"
@@ -257,6 +259,9 @@ class MarketSignalEngine:
         if tok_str in self._opt_ltp_cache and (now_ts - self._opt_ltp_cache[tok_str][0]) < 30:
             return self._opt_ltp_cache[tok_str][1]
 
+        if self.is_rate_limited():
+            return self._opt_ltp_cache.get(tok_str, (0, 0.0))[1]
+
         self._throttle(1.2)
         try:
             res = self.smart_api.getMarketData("LTP", {exch_seg: [tok_str]})
@@ -272,7 +277,6 @@ class MarketSignalEngine:
                         return val
         except Exception as e:
             print(f"[QUOTE TIMEOUT/WARN {tok_str}] {e}")
-            # Back off for 20s on connection timeout so UI doesn't stall every 10s
             prev_val = self._opt_ltp_cache.get(tok_str, (0, 0.0))[1]
             self._opt_ltp_cache[tok_str] = (now_ts - 10, prev_val)
             return prev_val
@@ -289,6 +293,9 @@ class MarketSignalEngine:
             tok_s = str(tok)
             if tok_s not in self._opt_ltp_cache or (now_ts - self._opt_ltp_cache[tok_s][0]) >= 30:
                 by_exch.setdefault(exch, set()).add(tok_s)
+
+        if self.is_rate_limited():
+            return {str(tok): self._opt_ltp_cache.get(str(tok), (0, 0.0))[1] for _, tok in token_requests if tok}
 
         for exch, toks in by_exch.items():
             self._throttle(1.2)
@@ -312,10 +319,7 @@ class MarketSignalEngine:
         return {str(tok): self._opt_ltp_cache.get(str(tok), (0, 0.0))[1] for _, tok in token_requests if tok}
 
     def get_index_otm_calls_and_puts(self, analysis_map: dict, otm_steps: int = 3):
-        """
-        Compute 3-strike OTM CE & OTM PE setups for NIFTY 50, SENSEX, and BANK NIFTY
-        in a single batched LTP fetch so the main screen has zero lag.
-        """
+        """Compute 3-strike OTM CE & OTM PE setups for NIFTY 50, SENSEX, and BANK NIFTY in batched LTP fetches."""
         specs = []
         token_reqs = []
 
@@ -360,17 +364,14 @@ class MarketSignalEngine:
 
             if bull_ok and (not call_wall or call_wall > ce_st):
                 otm_bias = f"BUY OTM CE ({otm_steps} Strikes)"
-                active_contract = ce_opt["label"]
                 active_ltp = ce_ltp
                 lot_sz = ce_opt["lotsize"]
             elif bear_ok and (not put_wall or put_wall < pe_st):
                 otm_bias = f"BUY OTM PE ({otm_steps} Strikes)"
-                active_contract = pe_opt["label"]
                 active_ltp = pe_ltp
                 lot_sz = pe_opt["lotsize"]
             else:
                 otm_bias = "WAIT (No Gamma Breakout)"
-                active_contract = f"CE: {ce_opt['symbol']} | PE: {pe_opt['symbol']}"
                 active_ltp = 0.0
                 lot_sz = 0
 
@@ -455,8 +456,8 @@ class MarketSignalEngine:
             return self._oi_cache[cache_key][1]
 
         default_oi = {"pcr": 1.0, "call_wall": None, "put_wall": None, "max_call_oi": 0, "max_put_oi": 0}
-        if self._opt_df is None or self._opt_df.empty:
-            return default_oi
+        if self.is_rate_limited() or self._opt_df is None or self._opt_df.empty:
+            return self._oi_cache.get(cache_key, (0, default_oi))[1]
 
         today_dt = pd.Timestamp.today().normalize()
         atm = round(spot_ltp / step) * step
@@ -531,6 +532,11 @@ class MarketSignalEngine:
         if underlying in self._vwap_cache and (now_ts - self._vwap_cache[underlying][0]) < 300:
             return self._vwap_cache[underlying][1]
 
+        now_hhmm = datetime.datetime.now().strftime("%H:%M")
+        # Skip futures candle REST call during pre-open / after-hours or active rate limit
+        if not ("09:15" <= now_hhmm <= "15:45") or self.is_rate_limited():
+            return self._vwap_cache.get(underlying, (0, None))[1]
+
         if self._fut_df is None or self._fut_df.empty:
             return None
         today_dt = pd.Timestamp.today().normalize()
@@ -542,11 +548,11 @@ class MarketSignalEngine:
 
         fut_row = sub.iloc[0]
         fut_df = self.fetch_historical_candles(
-            str(fut_row["exch_seg"]), str(fut_row["token"]), interval="FIVE_MINUTE", days=2, cache_ttl=300
+            str(fut_row["exch_seg"]), str(fut_row["token"]), interval="FIVE_MINUTE", days=4, cache_ttl=300
         )
         if fut_df.empty:
             cached_val = self._vwap_cache.get(underlying, (0, None))[1]
-            self._vwap_cache[underlying] = (now_ts - 210, cached_val)
+            self._vwap_cache[underlying] = (now_ts - 180, cached_val)
             return cached_val
 
         today_str = fut_df.iloc[-1]["timestamp"].strftime("%Y-%m-%d")
@@ -595,8 +601,16 @@ class MarketSignalEngine:
             if (now_ts - cached_ts) < cache_ttl and not cached_df.empty:
                 return cached_df.copy()
 
+        # Respect active AB1021 cooldown instead of waking up after 3s and re-triggering it
+        if self.is_rate_limited():
+            if cache_key in self._cache:
+                return self._cache[cache_key][1].copy()
+            return pd.DataFrame()
+
+        # Pull at least 10 calendar days so holidays + weekends never leave old/sparse history
+        effective_days = max(days, 10) if interval == "FIVE_MINUTE" else days
         to_date = datetime.datetime.now()
-        from_date = to_date - datetime.timedelta(days=days)
+        from_date = to_date - datetime.timedelta(days=effective_days)
         params = {
             "exchange": exchange,
             "symboltoken": token,
@@ -605,11 +619,11 @@ class MarketSignalEngine:
             "todate": to_date.strftime("%Y-%m-%d %H:%M"),
         }
 
-        self._throttle(1.2)
+        self._throttle(2.0)
         try:
             res = self.smart_api.getCandleData(params)
             if res and res.get("errorcode") == "AB1021":
-                self._mark_rate_limited(25.0)
+                self._mark_rate_limited(30.0)
             elif res and res.get("status") and res.get("data"):
                 df = pd.DataFrame(res["data"], columns=["timestamp", "open", "high", "low", "close", "volume"])
                 df["timestamp"] = pd.to_datetime(df["timestamp"])
@@ -619,11 +633,10 @@ class MarketSignalEngine:
                 self._cache[cache_key] = (now_ts, df)
                 self._save_disk_cache()
                 return df.copy()
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[CANDLE FETCH WARN {token}] {e}")
 
         if cache_key in self._cache:
-            self._cache[cache_key] = (now_ts - (cache_ttl - 45), self._cache[cache_key][1])
             return self._cache[cache_key][1].copy()
         return pd.DataFrame()
 
@@ -672,13 +685,24 @@ class MarketSignalEngine:
         if df.empty or len(df) < 30:
             return None
 
-        # Patch latest bar with sub-second WebSocket LTP for near-real-time Entry/Exit evaluation
+        now_dt = datetime.datetime.now()
+        now_hhmm = now_dt.strftime("%H:%M")
+        today_str = now_dt.strftime("%Y-%m-%d")
+        is_live_session = (
+            now_dt.weekday() < 5
+            and today_str not in self.holidays
+            and "09:15" <= now_hhmm <= "15:45"
+        )
+
         with self.lock:
             current_ltp = self.live_ltp.get(cfg["token"], df.iloc[-1]["close"])
 
-        df.loc[df.index[-1], "close"] = current_ltp
-        df.loc[df.index[-1], "high"] = max(df.iloc[-1]["high"], current_ltp)
-        df.loc[df.index[-1], "low"] = min(df.iloc[-1]["low"], current_ltp)
+        # Only patch the candle during live continuous trading when the last bar belongs to today
+        last_bar_date = df.iloc[-1]["timestamp"].strftime("%Y-%m-%d")
+        if is_live_session and last_bar_date == today_str:
+            df.loc[df.index[-1], "close"] = current_ltp
+            df.loc[df.index[-1], "high"] = max(df.iloc[-1]["high"], current_ltp)
+            df.loc[df.index[-1], "low"] = min(df.iloc[-1]["low"], current_ltp)
 
         df["ema9"] = ta.ema(df["close"], length=9)
         df["ema21"] = ta.ema(df["close"], length=21)
@@ -752,7 +776,7 @@ class MarketSignalEngine:
                     position = None
                     last_exit_idx = i
 
-            if position is None and (i - last_exit_idx) >= 3 and "09:20" <= hhmm <= "15:05":
+            if position is None and (i - last_exit_idx) >= 3 and "09:20" <= hhmm <= "15:14":
                 ema_spread = abs(row["ema9"] - row["ema21"])
                 is_lunch = "11:31" <= hhmm <= "13:20"
                 min_adx = 20 if is_lunch else 18
@@ -792,7 +816,6 @@ class MarketSignalEngine:
 
         oi_ctx = self.fetch_oi_context(cfg["underlying"], spot_ltp, step)
         vwap_level = self.get_futures_vwap(cfg["underlying"], spot_ltp)
-        now_hhmm = datetime.datetime.now().strftime("%H:%M")
         session_info = self.get_session_regime(now_hhmm)
         cas_info = self.get_cas_status(cfg["exchange"], cfg["token"])
         cas_ref = cas_info["ref_price"]
@@ -1078,7 +1101,7 @@ class MarketSignalEngine:
             if tok and tok not in token_to_cfg:
                 token_to_cfg[tok] = item
 
-        if not token_to_cfg:
+        if not token_to_cfg or self.is_rate_limited():
             return pd.DataFrame()
 
         self._throttle(1.2)
@@ -1150,7 +1173,7 @@ class MarketSignalEngine:
             self._breadth_score = sum(lc_pct_list) / len(lc_pct_list)
 
         opt_ltp_map = {}
-        if opt_tokens_to_fetch:
+        if opt_tokens_to_fetch and not self.is_rate_limited():
             self._throttle(1.2)
             try:
                 opt_res = self.smart_api.getMarketData("LTP", {"NFO": list(set(opt_tokens_to_fetch))})
