@@ -12,17 +12,19 @@ import pandas_ta as ta
 from dotenv import load_dotenv
 from SmartApi import SmartConnect
 from SmartApi.smartWebSocketV2 import SmartWebSocketV2
-from zoneinfo import ZoneInfo
 
-IST = ZoneInfo("Asia/Kolkata")
+load_dotenv()
+
+IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+
 
 def ist_now() -> datetime.datetime:
     return datetime.datetime.now(IST).replace(tzinfo=None)
 
+
 def ist_today() -> datetime.date:
     return datetime.datetime.now(IST).date()
 
-load_dotenv()
 
 API_KEY = os.getenv("ANGEL_API_KEY")
 CLIENT_CODE = os.getenv("ANGEL_CLIENT_CODE")
@@ -71,6 +73,7 @@ SWING_FO_UNIVERSE = [
 
 CACHE_FILE = "candle_cache.pkl"
 SCRIP_CACHE_FILE = "scrip_master_v3.pkl"
+MAX_ADVERSE_CANDLES = 4
 
 
 class MarketSignalEngine:
@@ -95,6 +98,7 @@ class MarketSignalEngine:
         self._cas_cache = {}
         self._vwap_cache = {}
         self._opt_ltp_cache = {}
+        self._opt_peak_prem = {}
         self._breadth_score = 0.0
         self.holidays = self._load_exchange_holidays()
 
@@ -231,7 +235,7 @@ class MarketSignalEngine:
         if self._opt_df is None or self._opt_df.empty:
             return fallback
 
-        today_dt = pd.Timestamp.today().normalize()
+        today_dt = pd.Timestamp(ist_today())
         subset = self._opt_df[
             (self._opt_df["name"] == underlying)
             & (self._opt_df["clean_strike"] == int(strike))
@@ -326,6 +330,25 @@ class MarketSignalEngine:
                     self._opt_ltp_cache[t_id] = (now_ts - 10, prev_val)
 
         return {str(tok): self._opt_ltp_cache.get(str(tok), (0, 0.0))[1] for _, tok in token_requests if tok}
+
+    def _compute_dynamic_option_sl(self, track_key: str, live_prem: float, adverse_streak: int) -> tuple:
+        """
+        Dynamic trailing option SL based on highest premium observed for the active trade.
+        Tightens automatically as adverse dip/up candles accumulate.
+        """
+        prev_peak = self._opt_peak_prem.get(track_key, live_prem)
+        peak_prem = max(prev_peak, live_prem)
+        self._opt_peak_prem[track_key] = peak_prem
+
+        if adverse_streak >= 3:
+            sl_mult = 0.90  # -10% from peak on 3rd adverse candle
+        elif adverse_streak == 2:
+            sl_mult = 0.85  # -15% from peak on 2nd adverse candle
+        else:
+            sl_mult = 0.80  # -20% trailing base SL
+
+        dyn_opt_sl = round(peak_prem * sl_mult, 2)
+        return dyn_opt_sl, round(peak_prem, 2)
 
     def get_index_otm_calls_and_puts(self, analysis_map: dict, otm_steps: int = 3):
         """Compute 3-strike OTM CE & OTM PE setups for NIFTY 50, SENSEX, and BANK NIFTY in batched LTP fetches."""
@@ -468,7 +491,7 @@ class MarketSignalEngine:
         if self.is_rate_limited() or self._opt_df is None or self._opt_df.empty:
             return self._oi_cache.get(cache_key, (0, default_oi))[1]
 
-        today_dt = pd.Timestamp.today().normalize()
+        today_dt = pd.Timestamp(ist_today())
         atm = round(spot_ltp / step) * step
         strikes = [atm + (k * step) for k in range(-5, 6)]
 
@@ -542,13 +565,12 @@ class MarketSignalEngine:
             return self._vwap_cache[underlying][1]
 
         now_hhmm = ist_now().strftime("%H:%M")
-        # Skip futures candle REST call during pre-open / after-hours or active rate limit
         if not ("09:15" <= now_hhmm <= "15:45") or self.is_rate_limited():
             return self._vwap_cache.get(underlying, (0, None))[1]
 
         if self._fut_df is None or self._fut_df.empty:
             return None
-        today_dt = pd.Timestamp.today().normalize()
+        today_dt = pd.Timestamp(ist_today())
         sub = self._fut_df[
             (self._fut_df["name"] == underlying) & (self._fut_df["expiry_dt"] >= today_dt)
         ].sort_values("expiry_dt")
@@ -610,13 +632,11 @@ class MarketSignalEngine:
             if (now_ts - cached_ts) < cache_ttl and not cached_df.empty:
                 return cached_df.copy()
 
-        # Respect active AB1021 cooldown instead of waking up after 3s and re-triggering it
         if self.is_rate_limited():
             if cache_key in self._cache:
                 return self._cache[cache_key][1].copy()
             return pd.DataFrame()
 
-        # Pull at least 10 calendar days so holidays + weekends never leave old/sparse history
         effective_days = max(days, 10) if interval == "FIVE_MINUTE" else days
         to_date = ist_now()
         from_date = to_date - datetime.timedelta(days=effective_days)
@@ -706,7 +726,6 @@ class MarketSignalEngine:
         with self.lock:
             current_ltp = self.live_ltp.get(cfg["token"], df.iloc[-1]["close"])
 
-        # Only patch the candle during live continuous trading when the last bar belongs to today
         last_bar_date = df.iloc[-1]["timestamp"].strftime("%Y-%m-%d")
         if is_live_session and last_bar_date == today_str:
             df.loc[df.index[-1], "close"] = current_ltp
@@ -741,7 +760,11 @@ class MarketSignalEngine:
         position = None
         entry_price = 0.0
         entry_time = ""
+        peak_price = 0.0
+        dynamic_sl = None
+        adverse_streak = 0
         last_exit_idx = -10
+        last_exit_reason = ""
 
         for i in range(1, len(df)):
             row = df.iloc[i]
@@ -753,9 +776,34 @@ class MarketSignalEngine:
 
             if d_str != prev["date_str"]:
                 position = None
+                dynamic_sl = None
+                peak_price = 0.0
+                adverse_streak = 0
 
             if position == "CE":
-                if row["close"] < row["ema9"] or row["close"] < (entry_price - 1.3 * row["atr"]):
+                # Update trailing peak and dynamic SL (ratchets upward only)
+                peak_price = max(peak_price, float(row["high"]))
+                atr_val = float(row["atr"])
+                trail_sl = peak_price - (1.3 * atr_val)
+                if (peak_price - entry_price) >= (1.0 * atr_val):
+                    trail_sl = max(trail_sl, entry_price)
+                dynamic_sl = max(dynamic_sl, trail_sl) if dynamic_sl is not None else trail_sl
+
+                # Count consecutive dip (red) candles
+                if row["close"] < row["open"]:
+                    adverse_streak += 1
+                else:
+                    adverse_streak = 0
+
+                exit_reason = None
+                if adverse_streak >= MAX_ADVERSE_CANDLES:
+                    exit_reason = f"EXIT ({MAX_ADVERSE_CANDLES} Dip Candles)"
+                elif row["close"] < dynamic_sl:
+                    exit_reason = "EXIT (Dynamic SL Hit)"
+                elif row["close"] < row["ema9"]:
+                    exit_reason = "EXIT (Below EMA9)"
+
+                if exit_reason:
                     pts = round(row["close"] - entry_price, 2)
                     markers.append({"time": ts, "position": "aboveBar", "color": "#ff9800", "shape": "arrowDown", "text": "EXIT"})
                     trade_log.append({
@@ -766,11 +814,39 @@ class MarketSignalEngine:
                         "Entry": round(entry_price, 2),
                         "Exit": round(row["close"], 2),
                         "Index Pts": pts,
+                        "Reason": exit_reason,
                     })
                     position = None
+                    dynamic_sl = None
+                    peak_price = 0.0
+                    adverse_streak = 0
                     last_exit_idx = i
+                    last_exit_reason = exit_reason
+
             elif position == "PE":
-                if row["close"] > row["ema9"] or row["close"] > (entry_price + 1.3 * row["atr"]):
+                # Update trailing trough and dynamic SL (ratchets downward only)
+                peak_price = min(peak_price, float(row["low"]))
+                atr_val = float(row["atr"])
+                trail_sl = peak_price + (1.3 * atr_val)
+                if (entry_price - peak_price) >= (1.0 * atr_val):
+                    trail_sl = min(trail_sl, entry_price)
+                dynamic_sl = min(dynamic_sl, trail_sl) if dynamic_sl is not None else trail_sl
+
+                # Count consecutive up (green) candles
+                if row["close"] > row["open"]:
+                    adverse_streak += 1
+                else:
+                    adverse_streak = 0
+
+                exit_reason = None
+                if adverse_streak >= MAX_ADVERSE_CANDLES:
+                    exit_reason = f"EXIT ({MAX_ADVERSE_CANDLES} Up Candles)"
+                elif row["close"] > dynamic_sl:
+                    exit_reason = "EXIT (Dynamic SL Hit)"
+                elif row["close"] > row["ema9"]:
+                    exit_reason = "EXIT (Above EMA9)"
+
+                if exit_reason:
                     pts = round(entry_price - row["close"], 2)
                     markers.append({"time": ts, "position": "belowBar", "color": "#ff9800", "shape": "arrowUp", "text": "EXIT"})
                     trade_log.append({
@@ -781,9 +857,14 @@ class MarketSignalEngine:
                         "Entry": round(entry_price, 2),
                         "Exit": round(row["close"], 2),
                         "Index Pts": pts,
+                        "Reason": exit_reason,
                     })
                     position = None
+                    dynamic_sl = None
+                    peak_price = 0.0
+                    adverse_streak = 0
                     last_exit_idx = i
+                    last_exit_reason = exit_reason
 
             if position is None and (i - last_exit_idx) >= 3 and "09:20" <= hhmm <= "15:14":
                 ema_spread = abs(row["ema9"] - row["ema21"])
@@ -809,13 +890,19 @@ class MarketSignalEngine:
 
                 if or_bull or bull_cross or bull_break or bull_cont:
                     position = "CE"
-                    entry_price = row["close"]
+                    entry_price = float(row["close"])
                     entry_time = time_str
+                    peak_price = float(row["high"])
+                    dynamic_sl = entry_price - (1.3 * float(row["atr"]))
+                    adverse_streak = 0
                     markers.append({"time": ts, "position": "belowBar", "color": "#00e676", "shape": "arrowUp", "text": "CE"})
                 elif or_bear or bear_cross or bear_break or bear_cont:
                     position = "PE"
-                    entry_price = row["close"]
+                    entry_price = float(row["close"])
                     entry_time = time_str
+                    peak_price = float(row["low"])
+                    dynamic_sl = entry_price + (1.3 * float(row["atr"]))
+                    adverse_streak = 0
                     markers.append({"time": ts, "position": "aboveBar", "color": "#ff1744", "shape": "arrowDown", "text": "PE"})
 
         latest = df.iloc[-1]
@@ -910,6 +997,7 @@ class MarketSignalEngine:
 
         opt_entry, opt_sl, opt_tgt, opt_lot, opt_cost = None, None, None, 0, "-"
         short_signal = "WAIT"
+        streak_note = ""
 
         locked_strike = round(entry_price / step) * step if position in ("CE", "PE") else atm_strike
         just_entered = bool(
@@ -935,36 +1023,52 @@ class MarketSignalEngine:
             strike_hint = f"Heavy Put Support @ {put_wall}"
             sl_level, target_level = None, None
         elif position == "CE":
-            action = f"BUY CE [Grade {grade} • {conf_score}%]" if just_entered else f"HOLD CE [Grade {grade} • {conf_score}%]{wall_warning}"
+            if adverse_streak >= 2:
+                streak_note = f" • ⚠️ {adverse_streak}/{MAX_ADVERSE_CANDLES} Dip Candles"
+            action = (
+                f"BUY CE [Grade {grade} • {conf_score}%]"
+                if just_entered
+                else f"HOLD CE [Grade {grade} • {conf_score}%]{wall_warning}{streak_note}"
+            )
             short_signal = "BUY CE" if just_entered else "HOLD CE"
             opt = self.get_option_details(cfg["underlying"], locked_strike, "CE")
             if opt["dte"] == 0:
                 opt = self.get_option_details(cfg["underlying"], locked_strike - step, "CE")
             strike_hint = opt["label"]
-            sl_level = round(max(entry_price - 1.3 * latest["atr"], spot_ltp - 1.3 * latest["atr"]), 2)
+            sl_level = round(dynamic_sl, 2) if dynamic_sl is not None else round(entry_price - 1.3 * latest["atr"], 2)
             target_level = round(entry_price + 2.5 * latest["atr"], 2)
 
             live_prem = self.fetch_live_option_ltp(opt["exch_seg"], opt["token"])
             if live_prem > 0:
+                track_key = f"{index_name}_{opt['token']}_{entry_time}"
+                dyn_opt_sl, _ = self._compute_dynamic_option_sl(track_key, live_prem, adverse_streak)
                 opt_entry = round(live_prem, 2)
-                opt_sl = round(live_prem * 0.80, 2)
+                opt_sl = dyn_opt_sl
                 opt_tgt = round(live_prem * 1.35, 2)
                 opt_lot = opt["lotsize"]
                 opt_cost = f"₹{live_prem * opt_lot:,.0f}"
         elif position == "PE":
-            action = f"BUY PE [Grade {grade} • {conf_score}%]" if just_entered else f"HOLD PE [Grade {grade} • {conf_score}%]{wall_warning}"
+            if adverse_streak >= 2:
+                streak_note = f" • ⚠️ {adverse_streak}/{MAX_ADVERSE_CANDLES} Up Candles"
+            action = (
+                f"BUY PE [Grade {grade} • {conf_score}%]"
+                if just_entered
+                else f"HOLD PE [Grade {grade} • {conf_score}%]{wall_warning}{streak_note}"
+            )
             short_signal = "BUY PE" if just_entered else "HOLD PE"
             opt = self.get_option_details(cfg["underlying"], locked_strike, "PE")
             if opt["dte"] == 0:
                 opt = self.get_option_details(cfg["underlying"], locked_strike + step, "PE")
             strike_hint = opt["label"]
-            sl_level = round(min(entry_price + 1.3 * latest["atr"], spot_ltp + 1.3 * latest["atr"]), 2)
+            sl_level = round(dynamic_sl, 2) if dynamic_sl is not None else round(entry_price + 1.3 * latest["atr"], 2)
             target_level = round(entry_price - 2.5 * latest["atr"], 2)
 
             live_prem = self.fetch_live_option_ltp(opt["exch_seg"], opt["token"])
             if live_prem > 0:
+                track_key = f"{index_name}_{opt['token']}_{entry_time}"
+                dyn_opt_sl, _ = self._compute_dynamic_option_sl(track_key, live_prem, adverse_streak)
                 opt_entry = round(live_prem, 2)
-                opt_sl = round(live_prem * 0.80, 2)
+                opt_sl = dyn_opt_sl
                 opt_tgt = round(live_prem * 1.35, 2)
                 opt_lot = opt["lotsize"]
                 opt_cost = f"₹{live_prem * opt_lot:,.0f}"
@@ -972,9 +1076,9 @@ class MarketSignalEngine:
             is_chop = latest["adx"] < 18 and ema_spread <= 0.22 * latest["atr"]
             just_exited = bool(markers and markers[-1]["time"] == int(latest["ist_ts"]) and markers[-1]["text"] == "EXIT")
             if just_exited:
-                action = "EXIT SIGNAL NOW"
+                action = f"EXIT SIGNAL NOW ({last_exit_reason})" if last_exit_reason else "EXIT SIGNAL NOW"
                 short_signal = "EXIT NOW (Close Trade)"
-                strike_hint = "EMA9 / SL Exit Triggered"
+                strike_hint = last_exit_reason or "EMA9 / Dynamic SL / Candle Exit"
             else:
                 action = "WAIT / NO TRADE" if is_chop else "FLAT / SCANNING"
                 short_signal = "WAIT (Sideways)" if is_chop else "FLAT (Scanning)"
@@ -1037,6 +1141,7 @@ class MarketSignalEngine:
             "opt_tgt": opt_tgt,
             "opt_lot": opt_lot,
             "opt_cost": opt_cost,
+            "adverse_streak": adverse_streak,
             "proj_mid": proj_mid,
             "proj_upper": proj_upper,
             "proj_lower": proj_lower,
